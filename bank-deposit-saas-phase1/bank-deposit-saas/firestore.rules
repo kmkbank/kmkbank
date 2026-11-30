@@ -1,0 +1,64 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isMember(wsId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
+    }
+
+    function isOwner(wsId) {
+      return isMember(wsId)
+        && get(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid)).data.role == 'owner';
+    }
+
+    // 사용자 프로필: 본인만 읽고 쓸 수 있음
+    match /users/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    // 워크스페이스
+    match /workspaces/{wsId} {
+      allow read: if isMember(wsId);
+
+      allow create: if signedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1
+        && request.resource.data.name.size() <= 40;
+
+      // 이름만 수정 가능, 소유자 변경 불가
+      allow update: if isOwner(wsId)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 1
+        && request.resource.data.name.size() <= 40;
+
+      // 거래 원장 보존 원칙에 따라 Phase 1에서는 삭제 불가
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow read: if isMember(wsId);
+
+        // 워크스페이스를 만든 본인만 자신의 owner 멤버 문서를 같은 배치(batch)에서 생성 가능
+        allow create: if signedIn()
+          && memberId == request.auth.uid
+          && request.resource.data.role == 'owner'
+          && getAfter(/databases/$(database)/documents/workspaces/$(wsId)).data.ownerId == request.auth.uid;
+
+        // 권한 변경/삭제는 Phase 2에서 추가
+        allow update, delete: if false;
+      }
+    }
+
+    // 내가 속한 워크스페이스 목록 조회용 (collection group 쿼리)
+    match /{path=**}/members/{memberId} {
+      allow list, get: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+  }
+}
