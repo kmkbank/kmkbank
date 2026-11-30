@@ -1,0 +1,145 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isMember(wsId) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid));
+    }
+
+    function roleOf(wsId) {
+      return get(/databases/$(database)/documents/workspaces/$(wsId)/members/$(request.auth.uid)).data.role;
+    }
+
+    function isOwner(wsId) {
+      return isMember(wsId) && roleOf(wsId) == 'owner';
+    }
+
+    function isManager(wsId) {
+      return isMember(wsId) && roleOf(wsId) in ['owner', 'admin'];
+    }
+
+    function validText(value, maxLen) {
+      return value is string && value.size() >= 1 && value.size() <= maxLen;
+    }
+
+    function validAmount(value) {
+      return value is int && value >= 0 && value <= 1000000000;
+    }
+
+    // 사용자 프로필: 본인만 읽고 쓸 수 있음
+    match /users/{uid} {
+      allow read, write: if signedIn() && request.auth.uid == uid;
+    }
+
+    match /workspaces/{wsId} {
+      allow read: if isMember(wsId);
+
+      allow create: if signedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && validText(request.resource.data.name, 40);
+
+      // 소유자만 이름 변경, 소유자 변경 불가
+      allow update: if isOwner(wsId)
+        && request.resource.data.ownerId == resource.data.ownerId
+        && validText(request.resource.data.name, 40);
+
+      // 거래 원장 보존 원칙: 워크스페이스 삭제 불가
+      allow delete: if false;
+
+      // ----- 멤버 -----
+      match /members/{memberId} {
+        allow read: if isMember(wsId);
+
+        // (1) 워크스페이스 생성자: 같은 배치에서 owner 문서 생성
+        // (2) 초대받은 사용자: 대기 중(pending) 초대의 role과 일치하는 문서만 생성
+        allow create: if signedIn() && memberId == request.auth.uid && (
+          (request.resource.data.role == 'owner'
+            && getAfter(/databases/$(database)/documents/workspaces/$(wsId)).data.ownerId == request.auth.uid)
+          ||
+          (request.resource.data.role in ['admin', 'viewer']
+            && get(/databases/$(database)/documents/workspaces/$(wsId)/invites/$(request.auth.token.email)).data.status == 'pending'
+            && get(/databases/$(database)/documents/workspaces/$(wsId)/invites/$(request.auth.token.email)).data.role == request.resource.data.role)
+        );
+
+        // 소유자만 다른 멤버의 권한 변경 (owner 지정 불가)
+        allow update: if isOwner(wsId)
+          && memberId != request.auth.uid
+          && resource.data.role != 'owner'
+          && request.resource.data.role in ['admin', 'viewer']
+          && request.resource.data.uid == resource.data.uid;
+
+        // 소유자는 다른 멤버 제거 가능, 모든 멤버는 본인 탈퇴 가능 (소유자 제외)
+        allow delete: if (isOwner(wsId) && memberId != request.auth.uid && resource.data.role != 'owner')
+          || (memberId == request.auth.uid && resource.data.role != 'owner');
+      }
+
+      // ----- 초대 (문서 ID = 초대받을 이메일, 소문자) -----
+      match /invites/{email} {
+        // 소유자는 전체 조회, 초대받은 본인은 자신의 초대만 조회
+        allow read: if isOwner(wsId) || email == request.auth.token.email;
+
+        allow create, update: if isOwner(wsId)
+          && request.resource.data.email == email
+          && request.resource.data.role in ['admin', 'viewer']
+          && request.resource.data.status == 'pending';
+
+        // 초대받은 본인이 수락/거절만 가능
+        allow update: if signedIn()
+          && email == request.auth.token.email
+          && resource.data.status == 'pending'
+          && request.resource.data.status in ['accepted', 'declined']
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.email == resource.data.email;
+
+        allow delete: if isOwner(wsId);
+      }
+
+      // ----- 프로젝트 -----
+      match /projects/{projectId} {
+        allow read: if isMember(wsId);
+
+        allow create: if isManager(wsId)
+          && validText(request.resource.data.name, 40)
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.status == 'active'
+          && validAmount(request.resource.data.targetAmount);
+
+        allow update: if isManager(wsId)
+          && validText(request.resource.data.name, 40)
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.status in ['active', 'closed']
+          && validAmount(request.resource.data.targetAmount);
+
+        allow delete: if false;
+
+        // ----- 납부자 -----
+        match /participants/{participantId} {
+          allow read: if isMember(wsId);
+
+          allow create, update: if isManager(wsId)
+            && validText(request.resource.data.name, 30)
+            && validText(request.resource.data.studentId, 20)
+            && validAmount(request.resource.data.expectedAmount);
+
+          allow delete: if isManager(wsId);
+        }
+      }
+    }
+
+    // 내가 속한 워크스페이스 목록 (collection group)
+    match /{path=**}/members/{memberId} {
+      allow list, get: if signedIn() && resource.data.uid == request.auth.uid;
+    }
+
+    // 내가 받은 초대 목록 (collection group)
+    match /{path=**}/invites/{email} {
+      allow list: if signedIn() && resource.data.email == request.auth.token.email;
+    }
+  }
+}
